@@ -163,7 +163,7 @@ test "a nextTick from a handler runs on the next tick, never inside the batch" {
     // The completion was dispatched, and its handler queued one post.
     try testing.expectEqual(@as(usize, 1), app.count);
     try testing.expectEqual(@as(usize, 0), app.deferred_seen);
-    try testing.expectEqual(@as(usize, 1), loop.deferred_len);
+    try testing.expectEqual(@as(u32, 1), loop.deferred.len);
 
     _ = try loop.tick(&app, App.onCompletion, .no_wait);
     try testing.expectEqual(@as(usize, 2), app.count);
@@ -285,23 +285,23 @@ test "a tick reports the facts a caller's policy needs" {
     const busy = try loop.tick(&app, App.onCompletion, .no_wait);
     try testing.expectEqual(@as(u32, 1), busy.cqes);
     try testing.expectEqual(@as(u32, 0), busy.deferred);
-    try testing.expect(!busy.entered);
-    try testing.expect(!busy.waited);
+    try testing.expect(!busy.entered());
+    try testing.expect(!busy.waited());
     try testing.expect(loop.now() > 0);
 
     // An idle tick enters: under DEFER_TASKRUN that is the only way the
     // kernel runs its deferred completions.
     const idle = try loop.tick(&app, App.onCompletion, .no_wait);
     try testing.expectEqual(@as(u32, 0), idle.cqes);
-    try testing.expect(idle.entered);
-    try testing.expect(!idle.waited);
+    try testing.expect(idle.entered());
+    try testing.expect(!idle.waited());
 
     // A deadline tick waits, and says so; the timestamps bracket it.
     const start = loop.now();
     const until: Wait = .{ .until = start + 10 * std.time.ns_per_ms };
     const timed = try loop.tick(&app, App.onCompletion, until);
-    try testing.expect(timed.entered);
-    try testing.expect(timed.waited);
+    try testing.expect(timed.entered());
+    try testing.expect(timed.waited());
     try testing.expect(timed.now_ns - timed.start_ns >= 10 * std.time.ns_per_ms);
 }
 
@@ -328,7 +328,7 @@ test "a polling tick reaps what its own poll revealed" {
 
     var app: App = .{};
     const ticked = try loop.tick(&app, App.onCompletion, .no_wait);
-    try testing.expect(ticked.entered);
+    try testing.expect(ticked.entered());
     try testing.expectEqual(@as(u32, 1), ticked.cqes);
     try testing.expectEqual(@as(usize, 1), app.count);
     try testing.expectEqual(@as(u16, 9), app.seen[0].slot);
@@ -350,14 +350,14 @@ test "a poll tick enters even when a completion is already visible" {
     // The visible completion is reaped either way; the difference is the
     // enter, which is what runs the kernel's deferred work.
     const plain = try loop.tick(&app, App.onCompletion, .no_wait);
-    try testing.expect(!plain.entered);
+    try testing.expect(!plain.entered());
     try testing.expectEqual(@as(u32, 1), plain.cqes);
 
     _ = try loop.nop(.{ .op = .timer, .slot = 2, .gen = 1 });
     try loop.ring.submit();
     const polled = try loop.tick(&app, App.onCompletion, .poll);
-    try testing.expect(polled.entered);
-    try testing.expect(!polled.waited);
+    try testing.expect(polled.entered());
+    try testing.expect(!polled.waited());
     try testing.expectEqual(@as(u32, 1), polled.cqes);
 }
 
@@ -719,7 +719,7 @@ test "stopDeferred keeps the rest of the queue in arrival order" {
     // arrival from this pass at the tail.
     try testing.expectEqual(@as(usize, 1), app.served);
     try testing.expectEqual(a.slot, app.seen[0].slot);
-    try testing.expectEqual(@as(usize, 3), loop.deferred_len);
+    try testing.expectEqual(@as(u32, 3), loop.deferred.len);
 
     // The next pass resumes at the head, not at the arrival: b, then c, then
     // the tag that parked during the previous pass.
@@ -728,4 +728,59 @@ test "stopDeferred keeps the rest of the queue in arrival order" {
     try testing.expectEqual(b.slot, app.seen[1].slot);
     try testing.expectEqual(c.slot, app.seen[2].slot);
     try testing.expectEqual(arrival.slot, app.seen[3].slot);
+}
+
+test "the deferred ring wraps without losing order" {
+    // The tail arithmetic is `(head + len) % tags.len`, which is the line that
+    // breaks quietly: a queue that has served past the end and queued past the
+    // end at once must still dispatch in arrival order.
+    var cqes: [8]linux.io_uring_cqe = undefined;
+    var deferred: [3]Tag = undefined;
+    var loop: Loop(Tag) = try .init(.{
+        .entries = 8,
+        .cqes = &cqes,
+        .deferred = &deferred,
+    });
+    defer loop.deinit();
+
+    const a: Tag = .{ .op = .send, .slot = 1, .gen = 1 };
+    const b: Tag = .{ .op = .send, .slot = 2, .gen = 1 };
+    const c: Tag = .{ .op = .send, .slot = 3, .gen = 1 };
+    const d: Tag = .{ .op = .send, .slot = 4, .gen = 1 };
+    try loop.nextTick(a);
+    try loop.nextTick(b);
+    try loop.nextTick(c);
+
+    const Order = struct {
+        const Self = @This();
+        seen: [8]Tag = undefined,
+        served: usize = 0,
+        stop_at: usize = 0,
+
+        fn on(self: *Self, l: *Loop(Tag), cqe: Loop(Tag).Cqe) !void {
+            self.seen[self.served] = cqe.tag;
+            self.served += 1;
+            if (self.stop_at != 0 and self.served == self.stop_at) l.stopDeferred();
+        }
+    };
+
+    // Serve the head only, so the queue's head is no longer at the start.
+    var first: Order = .{ .stop_at = 1 };
+    _ = try loop.tick(&first, Order.on, .no_wait);
+    try testing.expectEqual(@as(u32, 1), loop.deferred.head);
+    try testing.expectEqual(@as(u32, 2), loop.deferred.len);
+
+    // The next tag queued lands at the start of the slice, behind the two
+    // that are still waiting.
+    try loop.nextTick(d);
+    try testing.expectEqual(@as(u32, 3), loop.deferred.len);
+    try testing.expectError(error.DeferredFull, loop.nextTick(a));
+
+    var rest: Order = .{};
+    _ = try loop.tick(&rest, Order.on, .no_wait);
+    try testing.expectEqual(@as(usize, 3), rest.served);
+    try testing.expectEqual(b.slot, rest.seen[0].slot);
+    try testing.expectEqual(c.slot, rest.seen[1].slot);
+    try testing.expectEqual(d.slot, rest.seen[2].slot);
+    try testing.expectEqual(@as(u32, 0), loop.deferred.len);
 }

@@ -15,6 +15,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
+const IoUring = linux.IoUring;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 /// The kernel's provided-buffer ring. `BufferGroup.init` takes the ring:
@@ -27,7 +28,7 @@ const Allocator = std.mem.Allocator;
 /// needs kernel 6.12; `std` retries without the flag on an older kernel, which
 /// gives whole-buffer mode. `initBufferGroup` registers either mode
 /// explicitly, and whole-buffer mode consumes one buffer per completion.
-pub const BufferGroup = linux.IoUring.BufferGroup;
+pub const BufferGroup = IoUring.BufferGroup;
 
 const clock = @import("clock.zig");
 const Ring = @import("Ring.zig");
@@ -52,31 +53,31 @@ pub const BufferGroupOptions = struct {
 /// `recvMultishot` work on both, because `put` already handles the
 /// non-incremental return.
 pub fn initBufferGroup(
-    ring: *linux.IoUring,
-    allocator: Allocator,
+    ring: *IoUring,
+    gpa: Allocator,
     group_id: u16,
     buffer_size: u32,
     buffers_count: u16,
     options: BufferGroupOptions,
 ) !BufferGroup {
-    const buffers = try allocator.alloc(u8, buffer_size * buffers_count);
-    errdefer allocator.free(buffers);
-    const heads = try allocator.alloc(u32, buffers_count);
-    errdefer allocator.free(heads);
+    const buffers = try gpa.alloc(u8, buffer_size * buffers_count);
+    errdefer gpa.free(buffers);
+    const heads = try gpa.alloc(u32, buffers_count);
+    errdefer gpa.free(heads);
 
-    const br = try linux.IoUring.setup_buf_ring(ring.fd, buffers_count, group_id, .{
+    const br = try IoUring.setup_buf_ring(ring.fd, buffers_count, group_id, .{
         .inc = options.incremental,
     });
-    linux.IoUring.buf_ring_init(br);
+    IoUring.buf_ring_init(br);
 
-    const mask = linux.IoUring.buf_ring_mask(buffers_count);
+    const mask = IoUring.buf_ring_mask(buffers_count);
     var i: u16 = 0;
     while (i < buffers_count) : (i += 1) {
         const pos = buffer_size * i;
         heads[i] = 0;
-        linux.IoUring.buf_ring_add(br, buffers[pos..][0..buffer_size], i, mask, i);
+        IoUring.buf_ring_add(br, buffers[pos..][0..buffer_size], i, mask, i);
     }
-    linux.IoUring.buf_ring_advance(br, buffers_count);
+    IoUring.buf_ring_advance(br, buffers_count);
 
     return .{
         .ring = ring,
@@ -181,11 +182,49 @@ pub fn Loop(comptime Tag: type) type {
             };
         };
 
+        /// The deferred queue: tags queued for the next pass, held in the
+        /// caller's slice as a ring.
+        ///
+        /// A pass drains what it found when it started, so the queue is drawn
+        /// from `head` and the length is counted from there: a tag queued by a
+        /// handler lands behind that pass's snapshot, never in front of it.
+        pub const Deferred = struct {
+            /// One slot per tag, from `Options.deferred`. Empty disables
+            /// `nextTick`.
+            tags: []Tag,
+            /// The oldest tag: what a pass dispatches first.
+            head: u32 = 0,
+            /// Tags waiting behind `head`.
+            len: u32 = 0,
+
+            /// Queue `tag`, or refuse rather than drop it.
+            fn push(self: *Deferred, tag: Tag) error{DeferredFull}!void {
+                if (self.len == self.tags.len) {
+                    @branchHint(.unlikely);
+                    return error.DeferredFull;
+                }
+                const tail = (@as(usize, self.head) + self.len) % self.tags.len;
+                self.tags[tail] = tag;
+                self.len += 1;
+            }
+
+            /// Take the oldest queued tag. A pass that snapshotted `len` calls
+            /// it that many times and no more.
+            fn pop(self: *Deferred) Tag {
+                assert(self.len > 0);
+                const tag = self.tags[self.head];
+                self.head = @intCast((@as(usize, self.head) + 1) % self.tags.len);
+                self.len -= 1;
+                return tag;
+            }
+        };
+
         ring: Ring,
         cqes: []linux.io_uring_cqe,
-        deferred: []Tag,
-        deferred_head: usize = 0,
-        deferred_len: usize = 0,
+        deferred: Deferred,
+        /// Set by `stopDeferred` and cleared at the end of every pass. It is
+        /// not queue state: the queue does not change when a pass stops early,
+        /// only the drain does.
         deferred_stopped: bool = false,
         sq_floor: u16,
         now_ns: i64 = 0,
@@ -195,10 +234,13 @@ pub fn Loop(comptime Tag: type) type {
         pub fn init(options: Options) !Self {
             if (options.cqes.len == 0) return error.NoCompletionBatch;
             if (options.sq_floor == 0) return error.NoSubmissionFloor;
+            // The queue is indexed by u32, so a slice that does not fit them
+            // is not a per-pass handoff queue.
+            assert(options.deferred.len <= std.math.maxInt(u32));
             return .{
                 .ring = try .init(options.entries, options.setup),
                 .cqes = options.cqes,
-                .deferred = options.deferred,
+                .deferred = .{ .tags = options.deferred },
                 .sq_floor = options.sq_floor,
                 // A deadline computed from a zeroed clock is in the past, so
                 // the clock starts at init.
@@ -254,23 +296,16 @@ pub fn Loop(comptime Tag: type) type {
             self.stopped = true;
         }
 
-        /// Post `tag` for dispatch on the next tick, as though it completed.
-        /// A post from inside a handler runs one tick later, never in the
-        /// middle of the current batch.
-        /// Dispatch `tag` on the next tick, as though a completion had
-        /// arrived for it: the handler sees `res` zero, no flags, and
-        /// `Cqe.deferred` set. Nothing is submitted, and the kernel is not
+        /// Queue `tag` for dispatch on the next tick, as though it completed.
+        /// A queue from inside a handler runs one tick later, never in the
+        /// middle of the current batch: the handler sees `res` zero, no flags,
+        /// and `Cqe.deferred` set. Nothing is submitted, and the kernel is not
         /// involved; this is the loop's one synthetic completion.
         ///
-        /// A `nextTick` from inside a handler runs one tick later, so work
-        /// that arrived while dispatching cannot extend the current pass. The
-        /// queue is the caller's slice from `Options.deferred`, and a full
+        /// The queue is the caller's slice from `Options.deferred`, and a full
         /// queue returns `error.DeferredFull` rather than dropping the tag.
         pub fn nextTick(self: *Self, tag: Tag) error{DeferredFull}!void {
-            if (self.deferred_len == self.deferred.len) return error.DeferredFull;
-            const tail = (self.deferred_head + self.deferred_len) % self.deferred.len;
-            self.deferred[tail] = tag;
-            self.deferred_len += 1;
+            return self.deferred.push(tag);
         }
 
         /// End this pass's deferred dispatch, leaving the rest of the queue in
@@ -298,21 +333,42 @@ pub fn Loop(comptime Tag: type) type {
         /// busy-poll gate needs the gap, and the DEFER_TASKRUN rule needs to
         /// know the kernel ran its deferred completions.
         pub const Tick = struct {
+            /// What the tick's enter was, if it made one. Three states rather
+            /// than two booleans because only an enter can block: the pair
+            /// admitted "waited without entering", which the loop cannot
+            /// produce.
+            pub const Enter = enum {
+                /// The tick found work already waiting, so it did not enter.
+                none,
+                /// It entered without waiting. Under DEFER_TASKRUN this is
+                /// the only way the kernel runs deferred completions.
+                poll,
+                /// It entered and blocked for a completion or a deadline.
+                block,
+            };
+
             /// Completions from the kernel this tick.
             cqes: u32,
             /// Deferred tags this tick.
             deferred: u32,
-            /// The tick made a GETEVENTS enter. Under DEFER_TASKRUN this is
-            /// the only way the kernel runs deferred completions.
-            entered: bool,
-            /// That enter blocked for a completion or a deadline.
-            waited: bool,
+            /// What the tick's enter was.
+            enter: Enter = .none,
             /// When the tick started, before the enter.
             start_ns: i64,
             /// When the kernel's work became visible: after the enter, or the
             /// tick's start when it did not enter. `now_ns - start_ns` is what
             /// the tick spent entering and dispatching.
             now_ns: i64,
+
+            /// The tick made a GETEVENTS enter.
+            pub inline fn entered(self: Tick) bool {
+                return self.enter != .none;
+            }
+
+            /// That enter blocked for a completion or a deadline.
+            pub inline fn waited(self: Tick) bool {
+                return self.enter == .block;
+            }
         };
 
         pub fn tick(
@@ -355,7 +411,7 @@ pub fn Loop(comptime Tag: type) type {
             // The deferred count is a snapshot taken before dispatch: a tag
             // queued by a handler above runs on the next tick, so a handler
             // that queues work cannot starve the enter.
-            const deferred = self.deferred_len;
+            const deferred = self.deferred.len;
 
             // Publish whatever is queued before reaping, so work armed outside
             // a handler is not a tick late. The guard is `sqPending`, not a
@@ -365,30 +421,29 @@ pub fn Loop(comptime Tag: type) type {
             if (self.ring.sqPending() != 0) try self.ring.submit();
 
             var reaped: u32 = undefined;
-            var entered = false;
-            var waited = false;
+            var enter: Tick.Enter = .none;
 
             switch (wait) {
                 // The caller asked for an enter regardless of what is ready.
                 .poll => {
-                    entered = true;
+                    enter = .poll;
                     try self.ring.poll();
                     reaped = try self.ring.copyCqes(self.cqes);
                 },
                 .no_wait, .once, .until => {
                     reaped = try self.ring.copyCqes(self.cqes);
                     if (reaped == 0 and deferred == 0) {
-                        entered = true;
                         switch (wait) {
                             .poll => unreachable,
                             .no_wait => {
                                 // Still an enter: under DEFER_TASKRUN, an
                                 // empty completion queue is not proof that
                                 // there is no work.
+                                enter = .poll;
                                 try self.ring.poll();
                             },
                             .once => {
-                                waited = true;
+                                enter = .block;
                                 _ = try self.ring.wait(1, null);
                             },
                             .until => |deadline_ns| {
@@ -398,9 +453,10 @@ pub fn Loop(comptime Tag: type) type {
                                     // The deadline already passed. Poll, which
                                     // is the same enter without a wait for a
                                     // completion that cannot arrive first.
+                                    enter = .poll;
                                     try self.ring.poll();
                                 } else {
-                                    waited = true;
+                                    enter = .block;
                                     _ = try self.ring.wait(1, wait_ns);
                                 }
                             },
@@ -421,9 +477,8 @@ pub fn Loop(comptime Tag: type) type {
 
             const done: Tick = .{
                 .cqes = reaped,
-                .deferred = @intCast(deferred),
-                .entered = entered,
-                .waited = waited,
+                .deferred = deferred,
+                .enter = enter,
                 .start_ns = start_ns,
                 .now_ns = now_ns,
             };
@@ -431,7 +486,7 @@ pub fn Loop(comptime Tag: type) type {
                 before_dispatch(ctx, self, done);
             }
 
-            for (self.cqes[0..reaped]) |cqe| try handler(ctx, self, Self.fromRaw(cqe));
+            for (self.cqes[0..reaped]) |cqe| try handler(ctx, self, fromRaw(cqe));
             self.stats.cqes += reaped;
 
             // The snapshot bounds the pass. A handler may end it early with
@@ -439,10 +494,8 @@ pub fn Loop(comptime Tag: type) type {
             // arrival order, for the next pass.
             var n = deferred;
             while (n > 0 and !self.deferred_stopped) : (n -= 1) {
-                const tag = self.deferred[self.deferred_head];
-                self.deferred_head = (self.deferred_head + 1) % self.deferred.len;
-                self.deferred_len -= 1;
                 self.stats.deferred += 1;
+                const tag = self.deferred.pop();
                 try handler(ctx, self, .{ .tag = tag, .res = 0, .flags = 0, .deferred = true });
             }
             self.deferred_stopped = false;
@@ -479,12 +532,12 @@ pub fn Loop(comptime Tag: type) type {
         /// and the loop submits it at the end of the tick.
         pub fn sqe(self: *Self, tag: Tag) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.sqe(Self.encode(tag));
+            return self.ring.sqe(encode(tag));
         }
 
         pub fn nop(self: *Self, tag: Tag) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.nop(Self.encode(tag));
+            return self.ring.inner.nop(encode(tag));
         }
 
         /// A multishot accept. Every completion keeps `IORING_CQE_F_MORE` set
@@ -498,7 +551,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.accept_multishot(Self.encode(tag), fd, addr, addrlen, flags);
+            return self.ring.inner.accept_multishot(encode(tag), fd, addr, addrlen, flags);
         }
 
         pub fn connect(
@@ -509,7 +562,7 @@ pub fn Loop(comptime Tag: type) type {
             addrlen: posix.socklen_t,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.connect(Self.encode(tag), fd, addr, addrlen);
+            return self.ring.inner.connect(encode(tag), fd, addr, addrlen);
         }
 
         pub fn recv(
@@ -520,7 +573,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.recv(Self.encode(tag), fd, buffer, flags);
+            return self.ring.inner.recv(encode(tag), fd, buffer, flags);
         }
 
         pub fn recvmsg(
@@ -531,7 +584,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.recvmsg(Self.encode(tag), fd, msg, flags);
+            return self.ring.inner.recvmsg(encode(tag), fd, msg, flags);
         }
 
         pub fn send(
@@ -542,7 +595,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.send(Self.encode(tag), fd, buffer, flags);
+            return self.ring.inner.send(encode(tag), fd, buffer, flags);
         }
 
         pub fn sendmsg(
@@ -553,7 +606,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.sendmsg(Self.encode(tag), fd, msg, flags);
+            return self.ring.inner.sendmsg(encode(tag), fd, msg, flags);
         }
 
         /// Close a descriptor on the ring. The caller still owns the lifetime
@@ -561,7 +614,7 @@ pub fn Loop(comptime Tag: type) type {
         /// so a slot can only be reused after this completion lands.
         pub fn close(self: *Self, tag: Tag, fd: linux.fd_t) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.close(Self.encode(tag), fd);
+            return self.ring.inner.close(encode(tag), fd);
         }
 
         /// Cancel a request by its tag. A cancel finds only requests the
@@ -576,7 +629,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             if (self.ring.sqPending() != 0) try self.ring.submit();
             try self.room();
-            return self.ring.inner.cancel(Self.encode(tag), Self.encode(target), flags);
+            return self.ring.inner.cancel(encode(tag), encode(target), flags);
         }
 
         /// One `IORING_OP_TIMEOUT`, for a caller that wants the kernel to own
@@ -591,7 +644,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.timeout(Self.encode(tag), deadline, count, flags);
+            return self.ring.inner.timeout(encode(tag), deadline, count, flags);
         }
 
         pub fn pollAdd(
@@ -601,7 +654,7 @@ pub fn Loop(comptime Tag: type) type {
             poll_mask: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.poll_add(Self.encode(tag), fd, poll_mask);
+            return self.ring.inner.poll_add(encode(tag), fd, poll_mask);
         }
 
         pub fn shutdown(
@@ -611,7 +664,7 @@ pub fn Loop(comptime Tag: type) type {
             how: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.shutdown(Self.encode(tag), sockfd, how);
+            return self.ring.inner.shutdown(encode(tag), sockfd, how);
         }
 
         // ---- The rest of the operation set ----------------------------------
@@ -627,7 +680,7 @@ pub fn Loop(comptime Tag: type) type {
 
         pub fn fsync(self: *Self, tag: Tag, fd: linux.fd_t, flags: u32) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.fsync(Self.encode(tag), fd, flags);
+            return self.ring.inner.fsync(encode(tag), fd, flags);
         }
 
         pub fn read(
@@ -638,7 +691,7 @@ pub fn Loop(comptime Tag: type) type {
             offset: u64,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.read(Self.encode(tag), fd, buffer, offset);
+            return self.ring.inner.read(encode(tag), fd, buffer, offset);
         }
 
         pub fn write(
@@ -649,7 +702,7 @@ pub fn Loop(comptime Tag: type) type {
             offset: u64,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.write(Self.encode(tag), fd, buffer, offset);
+            return self.ring.inner.write(encode(tag), fd, buffer, offset);
         }
 
         /// Both ends registered: `IOSQE_FIXED_FILE` on each, and the offsets
@@ -664,7 +717,7 @@ pub fn Loop(comptime Tag: type) type {
             len: usize,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.splice(Self.encode(tag), fd_in, off_in, fd_out, off_out, len);
+            return self.ring.inner.splice(encode(tag), fd_in, off_in, fd_out, off_out, len);
         }
 
         /// `buffer` must have been registered with `ring.registerBuffers`, and
@@ -679,7 +732,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.read_fixed(
-                Self.encode(tag),
+                encode(tag),
                 fd,
                 buffer,
                 offset,
@@ -695,7 +748,7 @@ pub fn Loop(comptime Tag: type) type {
             offset: u64,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.writev(Self.encode(tag), fd, iovecs, offset);
+            return self.ring.inner.writev(encode(tag), fd, iovecs, offset);
         }
 
         pub fn writeFixed(
@@ -708,7 +761,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.write_fixed(
-                Self.encode(tag),
+                encode(tag),
                 fd,
                 buffer,
                 offset,
@@ -727,7 +780,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.accept(Self.encode(tag), fd, addr, addrlen, flags);
+            return self.ring.inner.accept(encode(tag), fd, addr, addrlen, flags);
         }
 
         /// Accept into registered file slot `file_index` (see
@@ -747,7 +800,7 @@ pub fn Loop(comptime Tag: type) type {
             // kernel takes any slot the caller reserved.
             const direct = try self.ring.inner.get_sqe();
             direct.prep_accept_direct(fd, addr, addrlen, flags, file_index);
-            direct.user_data = Self.encode(tag);
+            direct.user_data = encode(tag);
             return direct;
         }
 
@@ -761,7 +814,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.accept_multishot_direct(
-                Self.encode(tag),
+                encode(tag),
                 fd,
                 addr,
                 addrlen,
@@ -778,7 +831,7 @@ pub fn Loop(comptime Tag: type) type {
             ev: ?*linux.epoll_event,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.epoll_ctl(Self.encode(tag), epfd, fd, op, ev);
+            return self.ring.inner.epoll_ctl(encode(tag), epfd, fd, op, ev);
         }
 
         /// Zerocopy send. Produces two completions: the result, then a
@@ -792,7 +845,7 @@ pub fn Loop(comptime Tag: type) type {
             zc_flags: u16,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.send_zc(Self.encode(tag), fd, buffer, send_flags, zc_flags);
+            return self.ring.inner.send_zc(encode(tag), fd, buffer, send_flags, zc_flags);
         }
 
         pub fn sendZcFixed(
@@ -806,7 +859,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.send_zc_fixed(
-                Self.encode(tag),
+                encode(tag),
                 fd,
                 buffer,
                 send_flags,
@@ -823,7 +876,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.sendmsg_zc(Self.encode(tag), fd, msg, flags);
+            return self.ring.inner.sendmsg_zc(encode(tag), fd, msg, flags);
         }
 
         pub fn openat(
@@ -835,7 +888,7 @@ pub fn Loop(comptime Tag: type) type {
             mode: posix.mode_t,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.openat(Self.encode(tag), dir_fd, path, flags, mode);
+            return self.ring.inner.openat(encode(tag), dir_fd, path, flags, mode);
         }
 
         /// Open into registered file slot `file_index`.
@@ -850,7 +903,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.openat_direct(
-                Self.encode(tag),
+                encode(tag),
                 dir_fd,
                 path,
                 flags,
@@ -862,7 +915,7 @@ pub fn Loop(comptime Tag: type) type {
         /// Close registered file slot `file_index`.
         pub fn closeDirect(self: *Self, tag: Tag, file_index: u32) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.close_direct(Self.encode(tag), file_index);
+            return self.ring.inner.close_direct(encode(tag), file_index);
         }
 
         /// Cancel a timeout armed with `timeout` by its tag.
@@ -873,7 +926,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.timeout_remove(Self.encode(tag), Self.encode(target), flags);
+            return self.ring.inner.timeout_remove(encode(tag), encode(target), flags);
         }
 
         /// A timeout linked to the SQE before it, so it fires only if that
@@ -885,12 +938,12 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.link_timeout(Self.encode(tag), deadline, flags);
+            return self.ring.inner.link_timeout(encode(tag), deadline, flags);
         }
 
         pub fn pollRemove(self: *Self, tag: Tag, target: Tag) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.poll_remove(Self.encode(tag), Self.encode(target));
+            return self.ring.inner.poll_remove(encode(tag), encode(target));
         }
 
         pub fn pollUpdate(
@@ -903,9 +956,9 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.poll_update(
-                Self.encode(tag),
-                Self.encode(old),
-                Self.encode(new),
+                encode(tag),
+                encode(old),
+                encode(new),
                 poll_mask,
                 flags,
             );
@@ -920,7 +973,7 @@ pub fn Loop(comptime Tag: type) type {
             len: u64,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.fallocate(Self.encode(tag), fd, mode, offset, len);
+            return self.ring.inner.fallocate(encode(tag), fd, mode, offset, len);
         }
 
         pub fn statx(
@@ -933,7 +986,7 @@ pub fn Loop(comptime Tag: type) type {
             buf: *linux.Statx,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.statx(Self.encode(tag), dir_fd, path, flags, mask, buf);
+            return self.ring.inner.statx(encode(tag), dir_fd, path, flags, mask, buf);
         }
 
         pub fn renameat(
@@ -947,7 +1000,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.renameat(
-                Self.encode(tag),
+                encode(tag),
                 old_dir_fd,
                 old_path,
                 new_dir_fd,
@@ -964,7 +1017,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.unlinkat(Self.encode(tag), dir_fd, path, flags);
+            return self.ring.inner.unlinkat(encode(tag), dir_fd, path, flags);
         }
 
         pub fn mkdirat(
@@ -975,7 +1028,7 @@ pub fn Loop(comptime Tag: type) type {
             mode: posix.mode_t,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.mkdirat(Self.encode(tag), dir_fd, path, mode);
+            return self.ring.inner.mkdirat(encode(tag), dir_fd, path, mode);
         }
 
         pub fn symlinkat(
@@ -986,7 +1039,7 @@ pub fn Loop(comptime Tag: type) type {
             link_path: [*:0]const u8,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.symlinkat(Self.encode(tag), target, new_dir_fd, link_path);
+            return self.ring.inner.symlinkat(encode(tag), target, new_dir_fd, link_path);
         }
 
         pub fn linkat(
@@ -1000,7 +1053,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.linkat(
-                Self.encode(tag),
+                encode(tag),
                 old_dir_fd,
                 old_path,
                 new_dir_fd,
@@ -1019,7 +1072,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.waitid(Self.encode(tag), id_type, id, infop, options, flags);
+            return self.ring.inner.waitid(encode(tag), id_type, id, infop, options, flags);
         }
 
         pub fn socket(
@@ -1031,7 +1084,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.socket(Self.encode(tag), domain, socket_type, protocol, flags);
+            return self.ring.inner.socket(encode(tag), domain, socket_type, protocol, flags);
         }
 
         /// Socket into registered file slot `file_index`.
@@ -1046,7 +1099,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.socket_direct(
-                Self.encode(tag),
+                encode(tag),
                 domain,
                 socket_type,
                 protocol,
@@ -1067,7 +1120,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.socket_direct_alloc(
-                Self.encode(tag),
+                encode(tag),
                 domain,
                 socket_type,
                 protocol,
@@ -1084,7 +1137,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.bind(Self.encode(tag), fd, addr, addrlen, flags);
+            return self.ring.inner.bind(encode(tag), fd, addr, addrlen, flags);
         }
 
         pub fn listen(
@@ -1095,7 +1148,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.listen(Self.encode(tag), fd, backlog, flags);
+            return self.ring.inner.listen(encode(tag), fd, backlog, flags);
         }
 
         /// `IORING_OP_URING_CMD` on a socket: the only uring_cmd std encodes.
@@ -1111,7 +1164,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.cmd_sock(
-                Self.encode(tag),
+                encode(tag),
                 cmd_op,
                 fd,
                 level,
@@ -1130,7 +1183,7 @@ pub fn Loop(comptime Tag: type) type {
             opt: []const u8,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.setsockopt(Self.encode(tag), fd, level, optname, opt);
+            return self.ring.inner.setsockopt(encode(tag), fd, level, optname, opt);
         }
 
         pub fn getsockopt(
@@ -1142,7 +1195,7 @@ pub fn Loop(comptime Tag: type) type {
             opt: []u8,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.getsockopt(Self.encode(tag), fd, level, optname, opt);
+            return self.ring.inner.getsockopt(encode(tag), fd, level, optname, opt);
         }
 
         /// Multishot receive over a provided-buffer group: one SQE, one
@@ -1163,7 +1216,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return group.recv_multishot(Self.encode(tag), fd, flags);
+            return group.recv_multishot(encode(tag), fd, flags);
         }
 
         /// The bytes a provided-buffer completion filled, by its buffer id.
@@ -1197,7 +1250,7 @@ pub fn Loop(comptime Tag: type) type {
         ) !*linux.io_uring_sqe {
             try self.room();
             return self.ring.inner.provide_buffers(
-                Self.encode(tag),
+                encode(tag),
                 buffers,
                 buffer_size,
                 buffers_count,
@@ -1214,7 +1267,7 @@ pub fn Loop(comptime Tag: type) type {
             group_id: usize,
         ) !*linux.io_uring_sqe {
             try self.room();
-            return self.ring.inner.remove_buffers(Self.encode(tag), buffers_count, group_id);
+            return self.ring.inner.remove_buffers(encode(tag), buffers_count, group_id);
         }
 
         /// Publish the submission queue before it fills. A prep that finds it
