@@ -10,7 +10,7 @@ default:
 test:
     zig build test --summary all
 
-[doc("Run the benchmarks (testingx, ReleaseFast): the loop against the hand-written loop. `just bench -- --filter=Batch` picks a group")]
+[doc("Run the benchmarks (testingx, fast): the loop against the hand-written loop. `just bench -- --filter=Batch` picks a group")]
 [group("test")]
 bench *ARGS:
     zig build bench -- {{ ARGS }}

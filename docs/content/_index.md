@@ -455,7 +455,7 @@ that names an unpublished operation returns `ENOENT` and the target runs on.
 The loop is a wrapper over the ring, so the question is what the wrapper costs.
 `bench/loop.zig` runs the same work twice, once through `Loop`, once through
 `std.os.linux.IoUring` with the copy, enter, and dispatch written out, and the
-ratio is the answer. ReleaseFast, best of five interleaved runs, on an
+ratio is the answer. Fast mode, best of five interleaved runs, on an
 8-core aarch64 host:
 
 | case | loop | hand-written | ratio |
