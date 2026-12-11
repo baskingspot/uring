@@ -4,7 +4,7 @@ Working notes for AI coding agents in baskingspot/uring.
 
 ## What this is
 
-An io_uring completion loop for Zig: one ring, one tick, and a user_data type you define. It is incubating: unstable, with no promises about its API.
+An io_uring completion loop for Zig: one ring, one tick, and a user_data type you define. v0.1.0 is the first tag; the public API moves with semver.
 
 ## Environment
 
