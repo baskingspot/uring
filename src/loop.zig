@@ -99,6 +99,7 @@ pub fn Loop(comptime Tag: type) type {
 
         pub const TagType = Tag;
 
+        // ast-grep-ignore: public-struct-field-default -- options bag: call sites set the one knob
         pub const Options = struct {
             /// Submission queue depth. Must be a power of two.
             entries: u16 = 256,
@@ -128,7 +129,7 @@ pub fn Loop(comptime Tag: type) type {
             flags: u32,
             /// True when the loop synthesized this with `nextTick`: no kernel
             /// operation finished, and `res` is zero.
-            deferred: bool = false,
+            deferred: bool,
 
             /// The errno in `res`, or `.SUCCESS`. An io_uring result uses the
             /// syscall convention, so this is the std decoder and not a
@@ -193,9 +194,9 @@ pub fn Loop(comptime Tag: type) type {
             /// `nextTick`.
             tags: []Tag,
             /// The oldest tag: what a pass dispatches first.
-            head: u32 = 0,
+            head: u32,
             /// Tags waiting behind `head`.
-            len: u32 = 0,
+            len: u32,
 
             /// Queue `tag`, or refuse rather than drop it.
             fn push(self: *Deferred, tag: Tag) error{DeferredFull}!void {
@@ -225,11 +226,11 @@ pub fn Loop(comptime Tag: type) type {
         /// Set by `stopDeferred` and cleared at the end of every pass. It is
         /// not queue state: the queue does not change when a pass stops early,
         /// only the drain does.
-        deferred_stopped: bool = false,
+        deferred_stopped: bool,
         sq_floor: u16,
-        now_ns: i64 = 0,
-        stopped: bool = false,
-        stats: Stats = .zero,
+        now_ns: i64,
+        stopped: bool,
+        stats: Stats,
 
         pub fn init(options: Options) !Self {
             if (options.cqes.len == 0) return error.NoCompletionBatch;
@@ -240,11 +241,14 @@ pub fn Loop(comptime Tag: type) type {
             return .{
                 .ring = try .init(options.entries, options.setup),
                 .cqes = options.cqes,
-                .deferred = .{ .tags = options.deferred },
+                .deferred = .{ .tags = options.deferred, .head = 0, .len = 0 },
+                .deferred_stopped = false,
                 .sq_floor = options.sq_floor,
                 // A deadline computed from a zeroed clock is in the past, so
                 // the clock starts at init.
                 .now_ns = clock.monotonic(),
+                .stopped = false,
+                .stats = .zero,
             };
         }
 
@@ -273,7 +277,12 @@ pub fn Loop(comptime Tag: type) type {
         /// the completion queue itself instead of going through `tick`, which
         /// is the only other place that decodes a tag from a CQE.
         pub fn fromRaw(raw: linux.io_uring_cqe) Cqe {
-            return .{ .tag = decode(raw.user_data), .res = raw.res, .flags = raw.flags };
+            return .{
+                .tag = decode(raw.user_data),
+                .res = raw.res,
+                .flags = raw.flags,
+                .deferred = false,
+            };
         }
 
         /// The monotonic timestamp of this tick, in nanoseconds. It is read
@@ -352,7 +361,7 @@ pub fn Loop(comptime Tag: type) type {
             /// Deferred tags this tick.
             deferred: u32,
             /// What the tick's enter was.
-            enter: Enter = .none,
+            enter: Enter,
             /// When the tick started, before the enter.
             start_ns: i64,
             /// When the kernel's work became visible: after the enter, or the
