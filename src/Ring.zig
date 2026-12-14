@@ -31,6 +31,7 @@ const Ring = @This();
 /// that are meaningless without their bit, so a `u32` lets a caller pass
 /// `IORING_SETUP_SQ_AFF` without a CPU or `CQSIZE` without a size. Here each
 /// bit has a name and the values sit beside it.
+// ast-grep-ignore: public-struct-field-default -- options bag: call sites set the one knob
 pub const Setup = struct {
     /// Complete each operation by polling the device: O_DIRECT block and
     /// char devices, not sockets or pipes.

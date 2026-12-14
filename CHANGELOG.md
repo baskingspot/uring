@@ -13,6 +13,7 @@ All notable changes to uring are recorded here. The format follows
 
 - `Tick.entered` and `Tick.waited` are one field, `Tick.enter`, an enum of `.none`, `.poll`, and `.block`. Read `entered()` and `waited()` for the booleans, which keep their names. Only an enter can wait, so the old pair admitted a state the loop never produces.
 - The deferred queue is one `Loop.Deferred` value at `Loop.deferred`, holding the caller's slice, `head`, and `len`. Read `loop.deferred.len` where you read `loop.deferred_len`; `deferred_head` is now `loop.deferred.head` and is a `u32`. `Loop.deferred_stopped` stays on the loop, because it ends one pass's drain and does not touch the queue.
+- `Cqe.deferred`, `Deferred.head`, `Deferred.len`, and `Tick.enter` are required fields: the loop names every one, and a value built by hand must too. `Loop.Options` and `Ring.Setup` keep their defaults, because a call site sets one knob and leaves the rest.
 
 ## [0.4.0] - 2026-11-17
 
