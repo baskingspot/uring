@@ -6,9 +6,9 @@ const std = @import("std");
 const linux = std.os.linux;
 const testing = std.testing;
 
-const Loop = @import("loop.zig").Loop;
 const BufferGroup = @import("loop.zig").BufferGroup;
 const initBufferGroup = @import("loop.zig").initBufferGroup;
+const Loop = @import("loop.zig").Loop;
 
 /// A packed tag in handoff's shape: an operation, a slot, and a generation that
 /// makes a stale completion detectable.

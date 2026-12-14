@@ -13,11 +13,15 @@
 //! frees a byte, and never rearms an operation.
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
-const IoUring = linux.IoUring;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
+const IoUring = linux.IoUring;
+const posix = std.posix;
+
+const clock = @import("clock.zig");
+const Ring = @import("Ring.zig");
+
 /// The kernel's provided-buffer ring. `BufferGroup.init` takes the ring:
 /// `try uring.BufferGroup.init(&loop.ring.inner, allocator, group_id, size, count)`.
 ///
@@ -29,9 +33,6 @@ const Allocator = std.mem.Allocator;
 /// gives whole-buffer mode. `initBufferGroup` registers either mode
 /// explicitly, and whole-buffer mode consumes one buffer per completion.
 pub const BufferGroup = IoUring.BufferGroup;
-
-const clock = @import("clock.zig");
-const Ring = @import("Ring.zig");
 
 /// How `initBufferGroup` registers the ring.
 // ast-grep-ignore: public-struct-field-default -- options bag: call sites set the one knob

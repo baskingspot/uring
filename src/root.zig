@@ -58,12 +58,11 @@
 //! and `files_update2`. Those need an SQE or a registration built by hand; the
 //! `sqe()` escape hatch is where that goes.
 
-pub const Loop = @import("loop.zig").Loop;
-pub const Ring = @import("Ring.zig");
-
 pub const BufferGroup = @import("loop.zig").BufferGroup;
 pub const BufferGroupOptions = @import("loop.zig").BufferGroupOptions;
 pub const initBufferGroup = @import("loop.zig").initBufferGroup;
+pub const Loop = @import("loop.zig").Loop;
+pub const Ring = @import("Ring.zig");
 
 test {
     _ = Ring;

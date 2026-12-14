@@ -13,15 +13,16 @@
 //! that a kernel requirement, not a convention.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
 const linux = std.os.linux;
 const posix = std.posix;
 const testing = std.testing;
-const mem = std.mem;
-const assert = std.debug.assert;
-pub const RecvBuffer = linux.IoUring.RecvBuffer;
-pub const ReadBuffer = linux.IoUring.ReadBuffer;
 
 const clock = @import("clock.zig");
+
+pub const ReadBuffer = linux.IoUring.ReadBuffer;
+pub const RecvBuffer = linux.IoUring.RecvBuffer;
 
 const Ring = @This();
 
@@ -563,7 +564,7 @@ test "setup is a struct of named bits, not a flag word" {
     try testing.expect(sized.flags() & linux.IORING_SETUP_ATTACH_WQ == 0);
     // A word cannot carry the sizes beside a bit, so those two bits come
     // back clear rather than claiming a value the caller does not have.
-    const recovered = Setup.fromFlags(sized.flags());
+    const recovered: Setup = .fromFlags(sized.flags());
     try testing.expectEqual(@as(u32, 0), recovered.cq_entries);
     try testing.expectEqual(
         linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_SQ_AFF,

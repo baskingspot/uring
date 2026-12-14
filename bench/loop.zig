@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+
 const testingx = @import("testingx");
 const uring = @import("uring");
 
@@ -30,10 +31,6 @@ const batch = 128;
 fn onCompletion(ctx: *u64, _: *uring.Loop(Tag), cqe: uring.Loop(Tag).Cqe) !void {
     ctx.* += 1;
     sink +%= cqe.tag.slot;
-}
-
-fn armNops(ring: *uring.Ring) !void {
-    for (0..batch) |i| _ = try ring.inner.nop(.{ .op = 0, .slot = @intCast(i), .gen = 0 });
 }
 
 fn reapLoop(loop: *uring.Loop(Tag), ctx: *u64) !void {

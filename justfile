@@ -15,12 +15,12 @@ test:
 bench *ARGS:
     zig build bench -- {{ ARGS }}
 
-[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: baskingspot-lint, ziglint, zig fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
+[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: baskingspot-lint, ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
 lint:
     baskingspot-lint src
     ziglint
-    zig fmt --check src bench build.zig
+    ziglint fmt --check src bench build.zig
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md .github
     actionlint
@@ -30,7 +30,7 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
-    zig fmt src bench build.zig
+    ziglint fmt src bench build.zig
     nix fmt
     oxfmt README.md AGENTS.md .github
     just --fmt
