@@ -84,7 +84,7 @@ exe.root_module.addImport("uring", uring.module("uring"));
 just ci
 ```
 
-`nix develop` provides the toolchain. `just` lists the recipes, and `just ci` runs what CI runs. `just bench` compares the loop against the equivalent hand-written loop.
+Direnv loads the dev shell. `just` lists the recipes, and `just ci` runs what CI runs. `just bench` compares the loop against the equivalent hand-written loop.
 
 ## License
 
