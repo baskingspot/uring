@@ -423,35 +423,41 @@ pub fn Loop(comptime Tag: type) type {
             // that queues work cannot starve the enter.
             const deferred = self.deferred.len;
 
-            // Publish whatever is queued before reaping, so work armed outside
-            // a handler is not a tick late. The guard is `sqPending`, not a
-            // flag: it counts what std's prep helpers queued too, including
-            // through `ring.inner`, and it is zero when a previous tick
-            // already published, so it costs no syscall.
-            if (self.ring.sqPending() != 0) try self.ring.submit();
-
             var reaped: u32 = undefined;
             var enter: Tick.Enter = .none;
 
             switch (wait) {
                 // The caller asked for an enter regardless of what is ready.
+                // `poll()` flushes any pending SQEs together with
+                // `IORING_ENTER_GETEVENTS` in one `io_uring_enter` syscall.
                 .poll => {
                     enter = .poll;
                     try self.ring.poll();
                     reaped = try self.ring.copyCqes(self.cqes);
                 },
-                .no_wait, .once, .until => {
+                .no_wait => {
+                    // Publish work queued outside a handler before checking
+                    // for already-ready completions.
+                    if (self.ring.sqPending() != 0) try self.ring.submit();
                     reaped = try self.ring.copyCqes(self.cqes);
                     if (reaped == 0 and deferred == 0) {
+                        // Still an enter: under DEFER_TASKRUN, an empty
+                        // completion queue is not proof that there is no work.
+                        enter = .poll;
+                        try self.ring.poll();
+                        reaped = try self.ring.copyCqes(self.cqes);
+                    }
+                },
+                .once, .until => {
+                    // When the completion queue and deferred queue are both
+                    // empty, skip a separate `submit()` and let `wait`/`poll`
+                    // flush pending SQEs and enter in one `io_uring_enter`.
+                    if (self.ring.cqReady() != 0 or deferred != 0) {
+                        if (self.ring.sqPending() != 0) try self.ring.submit();
+                        reaped = try self.ring.copyCqes(self.cqes);
+                    } else {
                         switch (wait) {
-                            .poll => unreachable,
-                            .no_wait => {
-                                // Still an enter: under DEFER_TASKRUN, an
-                                // empty completion queue is not proof that
-                                // there is no work.
-                                enter = .poll;
-                                try self.ring.poll();
-                            },
+                            .poll, .no_wait => unreachable,
                             .once => {
                                 enter = .block;
                                 _ = try self.ring.wait(1, null);
@@ -471,10 +477,6 @@ pub fn Loop(comptime Tag: type) type {
                                 }
                             },
                         }
-                        // The enter may have produced completions — a poll
-                        // especially, which is how a deferred completion
-                        // becomes visible at all under DEFER_TASKRUN. Reap
-                        // them now, not next tick.
                         reaped = try self.ring.copyCqes(self.cqes);
                     }
                 },

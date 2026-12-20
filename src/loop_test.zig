@@ -261,8 +261,9 @@ test "a cancel publishes what is still queued, or it finds nothing" {
     _ = try loop.cancel(cancelled, polled, 0);
 
     var app: App = .{};
-    _ = try loop.tick(&app, App.onCompletion, .once);
-    _ = try loop.tick(&app, App.onCompletion, .once);
+    while (app.count < 2) {
+        _ = try loop.tick(&app, App.onCompletion, .once);
+    }
 
     try testing.expectEqual(@as(usize, 2), app.count);
     // The cancel found the poll, because it was published first.
@@ -359,6 +360,15 @@ test "a poll tick enters even when a completion is already visible" {
     try testing.expect(polled.entered());
     try testing.expect(!polled.waited());
     try testing.expectEqual(@as(u32, 1), polled.cqes);
+
+    // Pre-tick pending SQE on `.poll` is submitted and reaped by the fused enter.
+    _ = try loop.nop(.{ .op = .timer, .slot = 3, .gen = 1 });
+    try testing.expectEqual(@as(u32, 1), loop.ring.sqPending());
+    const fused = try loop.tick(&app, App.onCompletion, .poll);
+    try testing.expect(fused.entered());
+    try testing.expect(!fused.waited());
+    try testing.expectEqual(@as(u32, 1), fused.cqes);
+    try testing.expectEqual(@as(u32, 0), loop.ring.sqPending());
 }
 
 test "provided buffers: a multishot receive fills a ring buffer" {

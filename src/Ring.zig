@@ -326,9 +326,12 @@ pub fn submit(self: *Ring) !void {
     _ = try self.inner.submit();
 }
 
-/// Run the completions the kernel deferred without waiting for one. Under
-/// DEFER_TASKRUN these run only inside an enter, so an empty completion queue
-/// is not proof that there is no work.
+/// Submit any queued SQEs and run the completions the kernel deferred without
+/// waiting for one. Under DEFER_TASKRUN deferred completions run only inside
+/// an enter, so an empty completion queue is not proof that there is no work.
+///
+/// Combining submission with `IORING_ENTER_GETEVENTS` avoids a second
+/// `io_uring_enter` syscall when work was queued before polling.
 ///
 /// A signal cannot interrupt anything here: the enter asks for no completion
 /// and waits for nothing, so `SignalInterrupt` is absorbed rather than handed
