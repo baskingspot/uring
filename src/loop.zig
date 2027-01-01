@@ -494,7 +494,7 @@ pub fn Loop(comptime Tag: type) type {
                 .start_ns = start_ns,
                 .now_ns = now_ns,
             };
-            if (comptime @TypeOf(before_dispatch) != @TypeOf(null)) {
+            if (@TypeOf(before_dispatch) != @TypeOf(null)) {
                 before_dispatch(ctx, self, done);
             }
 

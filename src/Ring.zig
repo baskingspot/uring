@@ -18,6 +18,7 @@ const mem = std.mem;
 const linux = std.os.linux;
 const posix = std.posix;
 const testing = std.testing;
+const time = std.time;
 
 const clock = @import("clock.zig");
 
@@ -382,8 +383,8 @@ fn enter(
     };
     if (timeout_ns) |ns| {
         ts = .{
-            .sec = @intCast(ns / std.time.ns_per_s),
-            .nsec = @intCast(ns % std.time.ns_per_s),
+            .sec = @intCast(ns / time.ns_per_s),
+            .nsec = @intCast(ns % time.ns_per_s),
         };
         // `ts` is on this frame and `arg` points at it for the length of the
         // syscall. Do not move it into the argument struct.
@@ -445,7 +446,7 @@ test "a prepped SQE is one submit away and its user_data survives" {
     try ring.submit();
 
     var buf: [8]linux.io_uring_cqe = undefined;
-    const waited = try ring.wait(1, 2 * std.time.ns_per_s);
+    const waited = try ring.wait(1, 2 * time.ns_per_s);
     try testing.expect(!waited.timed_out);
     const n = try ring.copyCqes(&buf);
     try testing.expectEqual(@as(u32, 1), n);
@@ -461,15 +462,15 @@ test "the enter deadline ends the wait with nothing in flight" {
     defer ring.deinit();
 
     const started = clock.monotonic();
-    const waited = try ring.wait(1, 20 * std.time.ns_per_ms);
+    const waited = try ring.wait(1, 20 * time.ns_per_ms);
     const elapsed: u64 = @intCast(clock.monotonic() - started);
 
     try testing.expect(waited.timed_out);
     try testing.expectEqual(@as(u32, 0), waited.submitted);
-    try testing.expect(elapsed >= 20 * std.time.ns_per_ms);
+    try testing.expect(elapsed >= 20 * time.ns_per_ms);
     // A deadline, not a hang: a generous ceiling catches a masked errno that
     // turns the timeout into an infinite wait.
-    try testing.expect(elapsed < 2 * std.time.ns_per_s);
+    try testing.expect(elapsed < 2 * time.ns_per_s);
 }
 
 test "a deadline does not eat a completion that arrives first" {
@@ -479,7 +480,7 @@ test "a deadline does not eat a completion that arrives first" {
     _ = try ring.sqe(7);
     try ring.submit();
 
-    const waited = try ring.wait(1, 2 * std.time.ns_per_s);
+    const waited = try ring.wait(1, 2 * time.ns_per_s);
     try testing.expect(!waited.timed_out);
     // The earlier submit consumed the SQE, so this enter handed over none.
     try testing.expectEqual(@as(u32, 0), waited.submitted);
@@ -513,7 +514,7 @@ test "a full submission queue flushes instead of failing" {
     var seen: u32 = 0;
     var buf: [16]linux.io_uring_cqe = undefined;
     while (seen < 9) {
-        _ = try ring.wait(1, 2 * std.time.ns_per_s);
+        _ = try ring.wait(1, 2 * time.ns_per_s);
         seen += try ring.copyCqes(&buf);
     }
     try testing.expectEqual(@as(u32, 9), seen);

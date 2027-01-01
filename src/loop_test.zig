@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const testing = std.testing;
+const time = std.time;
 
 const BufferGroup = @import("loop.zig").BufferGroup;
 const initBufferGroup = @import("loop.zig").initBufferGroup;
@@ -124,11 +125,11 @@ test "the enter deadline ends a tick with nothing in flight" {
 
     var app: App = .{};
     const start = loop.now();
-    _ = try loop.tick(&app, App.onCompletion, .{ .until = start + 20 * std.time.ns_per_ms });
+    _ = try loop.tick(&app, App.onCompletion, .{ .until = start + 20 * time.ns_per_ms });
 
     const elapsed = loop.now() - start;
-    try testing.expect(elapsed >= 20 * std.time.ns_per_ms);
-    try testing.expect(elapsed < 2 * std.time.ns_per_s);
+    try testing.expect(elapsed >= 20 * time.ns_per_ms);
+    try testing.expect(elapsed < 2 * time.ns_per_s);
     // The clock was refreshed after the sleep, not before it.
     try testing.expect(loop.now() > start);
 }
@@ -299,11 +300,11 @@ test "a tick reports the facts a caller's policy needs" {
 
     // A deadline tick waits, and says so; the timestamps bracket it.
     const start = loop.now();
-    const until: Wait = .{ .until = start + 10 * std.time.ns_per_ms };
+    const until: Wait = .{ .until = start + 10 * time.ns_per_ms };
     const timed = try loop.tick(&app, App.onCompletion, until);
     try testing.expect(timed.entered());
     try testing.expect(timed.waited());
-    try testing.expect(timed.now_ns - timed.start_ns >= 10 * std.time.ns_per_ms);
+    try testing.expect(timed.now_ns - timed.start_ns >= 10 * time.ns_per_ms);
 }
 
 test "a polling tick reaps what its own poll revealed" {
@@ -418,7 +419,7 @@ test "provided buffers: a multishot receive fills a ring buffer" {
     var spins: usize = 0;
     while (cap.cqe == null or cap.cqe.?.errno() != linux.E.CANCELED) : (spins += 1) {
         if (spins == 8) return error.TestUnexpectedResult;
-        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + std.time.ns_per_s });
+        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + time.ns_per_s });
     }
 
     group.deinit(testing.allocator);
@@ -518,7 +519,7 @@ test "provided buffers: incremental mode keeps one buffer across completions" {
     var spins: usize = 0;
     while ((!cancel_done or (!cancelled and !fell_back)) and spins < 8) : (spins += 1) {
         cap.n = 0;
-        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + std.time.ns_per_s });
+        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + time.ns_per_s });
         for (cap.cqes[0..cap.n]) |cqe| {
             if (cqe.tag.slot == cancel_tag.slot and cqe.tag.op == cancel_tag.op) cancel_done = true;
             if (cqe.errno() == linux.E.CANCELED) cancelled = true;
@@ -632,7 +633,7 @@ test "provided buffers: whole-buffer mode gives one completion per message" {
     var cancelled = false;
     spins = 0;
     while (!cancelled and spins < 8) : (spins += 1) {
-        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + std.time.ns_per_s });
+        _ = try loop.tick(&cap, Capture.on, .{ .until = loop.now() + time.ns_per_s });
         for (cap.cqes[0..cap.n]) |cqe| {
             if (cqe.errno() == linux.E.CANCELED) cancelled = true;
         }
